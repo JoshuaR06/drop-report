@@ -10,7 +10,7 @@ public static class MatchAnalyzer
 {
     /// <summary>Bump when the summary gains data: the app re-reads older summaries on its next scan.
     /// 2 = chest refills + landing spot. 4 = re-read after a reverted landmark filter (3). 5 = elimination credit follows the knock. 6 = dug-up treasure chests. 7 = Sprite chest variants, Sprite Locator chests, treasure reveals. 8 = treasure earned (prize moments).</summary>
-    public const int SummaryVersion = 11;   // 9 = teammates' searches out of view (TeamEstimate). 10 = treasures set off by them. 11 = each chest's time (Treasure Hours per chest).
+    public const int SummaryVersion = 12;   // 9 = teammates' searches out of view (TeamEstimate). 10 = treasures set off by them. 11 = each chest's time (Treasure Hours per chest). 12 = chests counted per chest (permanent name), on completion, refills with evidence, late ones tied to their search (audit 28 Nov).
 
     public static MatchResult Analyze(string replayPath, ItemTable names, ILogger logger = null, MapGeo geo = null)
     {
@@ -84,18 +84,39 @@ public static class MatchAnalyzer
         // ---- chests: my search events with loot, teammates' search events (team modes share chest rewards)
         var used = new HashSet<PickupState>();
         var chestEvents = new List<ChestEvent>();
-        var searchedBefore = new HashSet<uint>();
+        // a chest searched out of view (Late) comes into view later: tie it to its searcher's own search (the pawn's
+        // search flag, sent at any distance) shortly before, so its time and place are the real ones and the unseen-team
+        // estimate below doesn't count that search a second time
+        var linked = new HashSet<MatchReader.SearchSpan>();
+        var spanPos = new Dictionary<SearchEvent, (double x, double y)>(ReferenceEqualityComparer.Instance);
+        var shownEv = r.Chests.Events.Where(e => !e.Late).ToList();
+        bool Shown(MatchReader.SearchSpan q) => shownEv.Any(e => e.Pawn == q.Pawn && e.T >= q.T - 0.5f && e.T <= (q.End ?? q.T + 1) + 4);
+        bool OutOfView(MatchReader.SearchSpan q) => Role(q.Pawn) == 0 || r.PositionAt(myPawns, q.T, 15) is not { } me
+            || Math.Sqrt(Math.Pow(me.x - q.X, 2) + Math.Pow(me.y - q.Y, 2)) / 100 > 150;
+        var events = r.Chests.Events.OrderBy(e => e.T).Select(e =>
+        {
+            if (!e.Late || Role(e.Pawn) > 1) return e;
+            var s = r.SearchStarts.Where(q => q.Pawn == e.Pawn && q.T <= e.T && q.T >= e.T - 180 && (q.End is not float en || en - q.T >= TeamEstimate.MinSeconds)
+                                              && !linked.Contains(q) && !Shown(q) && OutOfView(q))
+                                  .OrderByDescending(q => q.T).FirstOrDefault();
+            if (s == null) return e;
+            linked.Add(s);
+            var moved = e with { T = s.End ?? s.T + 0.8f };
+            spanPos[moved] = (s.X, s.Y);
+            return moved;
+        }).OrderBy(e => e.T).ToList();
+        var searchedBefore = new HashSet<string>();
         var refill = new HashSet<SearchEvent>(ReferenceEqualityComparer.Instance);
-        foreach (var e in r.Chests.Events.OrderBy(e => e.T))
-            if (e.Guid is uint g && !searchedBefore.Add(g)) refill.Add(e);
-        foreach (var e in r.Chests.Events.Where(e => e.Kind != "carried" && Role(e.Pawn) <= 1))
+        foreach (var e in events)
+            if ((e.ChestId ?? (e.Guid is uint g ? $"#{g}" : null)) is string chestKey && !searchedBefore.Add(chestKey)) refill.Add(e);
+        foreach (var e in events.Where(e => Role(e.Pawn) <= 1))
         {
             var mine = Role(e.Pawn) == 0;
-            var pos = r.PositionAt(new[] { e.Pawn }, e.T);
+            var pos = spanPos.TryGetValue(e, out var sp) ? sp : r.PositionAt(new[] { e.Pawn }, e.T);
             var loot = new List<LootItem>(); double? cx = null, cy = null;
             if (mine && pos != null)
             {
-                var m = LootMatcher.For(e.T, pos.Value.x, pos.Value.y, allPk, used);
+                var m = LootMatcher.For(e.T, pos.Value.x, pos.Value.y, allPk, used, range: e.Kind == "broken");
                 loot = m.Items.Select(p => names.Lookup(p.Item, Who(p.PickupTarget))).ToList();
                 cx = m.Cx; cy = m.Cy;
             }
@@ -109,7 +130,7 @@ public static class MatchAnalyzer
         var taken = myChests.SelectMany(c => c.Loot).Where(l => l.TakenBy == "me").ToList();
         var chests = new ChestStats(myChests.Count(c => c.Kind == "opened"), myChests.Count(c => c.Kind == "broken"), myChests.Sum(c => c.Loot.Count), taken.Count,
             taken.Where(l => l.Kind != "Ammo").Select(l => new TakenItem(l.Name, l.Rarity)).ToList(), ByType(myChests), ByType(teamChests),
-            r.Chests.Events.Where(e => Role(e.Pawn) == 1 && e.Kind != "carried" && e.T >= busJump).Select(e => e.Pawn).Distinct().Count());
+            events.Where(e => Role(e.Pawn) == 1 && e.T >= busJump).Select(e => e.Pawn).Distinct().Count());
         var seasonItems = myPickups.Where(p => (p.PickedAt ?? 0) >= busJump && Rules.SeasonItem(p.Item) != null).OrderBy(p => p.PickedAt)
             .Select(p => { var li = names.Lookup(p.Item, "me"); return new SeasonPickup(Math.Round(p.PickedAt ?? 0, 1), li.Name, li.Rarity, Rules.SeasonItem(p.Item)); }).ToList();
 
@@ -200,7 +221,7 @@ public static class MatchAnalyzer
             var ups = g.Select(p => (TreasureHuntPrizeChest)p.Update).ToList();
             var t0 = g.Min(p => p.T);
             var opener = ups.Select(x => x.OpeningPawn).LastOrDefault(x => x != null);
-            var near = r.Chests.Events.Where(e => Math.Abs(e.T - t0) <= 1.5f).OrderBy(e => Math.Abs(e.T - t0)).FirstOrDefault();
+            var near = events.Where(e => Math.Abs(e.T - t0) <= 1.5f).OrderBy(e => Math.Abs(e.T - t0)).FirstOrDefault();
             var who = opener is uint op ? Who(op) : near != null ? Who(near.Pawn) : "unknown";
             var broken = ups.Any(x => x.bFromDestruction == true || x.bDestroyed == true) && (near == null || near.Kind == "broken" || ups.Any(x => x.bFromDestruction == true));
             var kind = ups[0] switch { TreasureHuntPrizeChestRare => "Rare Chest", TreasureHuntPrizeChestSprite => "Sprite Chest", _ => near != null ? Rules.ChestLabel(near.Chest) : "Chest" };

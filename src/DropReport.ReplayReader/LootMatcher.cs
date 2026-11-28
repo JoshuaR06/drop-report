@@ -13,6 +13,39 @@ public static class LootMatcher
 {
     public sealed record Match(List<PickupState> Items, double? Cx, double? Cy);
 
+    /// <summary>A chest broken from range drops its loot at the chest, not by the shooter: with <paramref name="range"/>,
+    /// when nothing lands within 7 m, take the loot packet that arrived within 0.15 s of the break and lies within
+    /// <see cref="RangeM"/> of the shooter (the closest such packet). Its centre is the chest's position.</summary>
+    public const double RangeM = 150;
+
+    public static Match For(float t, double x, double y, IReadOnlyList<PickupState> pickups, HashSet<PickupState> used, bool range)
+    {
+        var m = For(t, x, y, pickups, used);
+        if (!range || m.Items.Count > 0) return m;
+        var cand = pickups.Where(p => p.Tossed && !used.Contains(p) && Math.Abs(p.FirstSeen - t) <= 0.15).OrderBy(p => p.FirstSeen).ToList();
+        var clusters = new List<List<PickupState>>();
+        foreach (var p in cand)
+        {
+            if (clusters.Count > 0 && p.FirstSeen - clusters[^1][^1].FirstSeen < 0.03) clusters[^1].Add(p);
+            else clusters.Add(new() { p });
+        }
+        (List<PickupState> items, FVector c, double d) best = (null, null, double.MaxValue);
+        foreach (var cl in clusters)
+        {
+            var pos = cl.SelectMany(Positions).ToList();
+            if (pos.Count == 0) continue;
+            foreach (var k in new[] { 1f, 10f })
+            {
+                var cx = pos.Average(v => v.X * k); var cy = pos.Average(v => v.Y * k);
+                var d = Math.Sqrt(Math.Pow(cx - x, 2) + Math.Pow(cy - y, 2)) / 100;
+                if (d <= RangeM && d < best.d) best = (cl, new FVector((float)cx, (float)cy, 0), d);
+            }
+        }
+        if (best.items == null) return m;
+        foreach (var p in best.items) used.Add(p);
+        return new Match(best.items, Math.Round(best.c.X), Math.Round(best.c.Y));
+    }
+
     public static Match For(float t, double x, double y, IReadOnlyList<PickupState> pickups, HashSet<PickupState> used)
     {
         var cand = pickups.Where(p => p.Tossed && !used.Contains(p) && p.FirstSeen >= t - 0.4 && p.FirstSeen <= t + 0.8).OrderBy(p => p.FirstSeen).ToList();

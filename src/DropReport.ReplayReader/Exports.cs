@@ -15,6 +15,10 @@ public class TrackedChest : BaseContainer
 {
     [NetFieldExport("SearchingPawn", RepLayoutCmdType.PropertyObject)]
     public uint? SearchingPawn { get; set; }
+    // The library's base fields are plain bools/ints (false/0 when not sent); these say whether the update carried them.
+    [NetFieldExport("bAlreadySearched", RepLayoutCmdType.PropertyBool)] public new bool? bAlreadySearched { get; set; }
+    [NetFieldExport("bDestroyed", RepLayoutCmdType.PropertyBool)] public new bool? bDestroyed { get; set; }
+    [NetFieldExport("SearchAnimationCount", RepLayoutCmdType.PropertyUInt32)] public new uint? SearchAnimationCount { get; set; }
     [NetFieldExport("bDestroyOnPlayerBuildingPlacement", RepLayoutCmdType.PropertyBool)]
     public bool bDestroyOnPlayerBuildingPlacement { get; set; }
     [NetFieldExport("ResourceType", RepLayoutCmdType.Enum)]

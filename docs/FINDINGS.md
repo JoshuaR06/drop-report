@@ -19,11 +19,28 @@ to `src/DropReport.ReplayReader`.
 - Our `TrackedChest` export reads `SearchingPawn` (the library's class doesn't). Chest kinds: Tiered_Chest_Athena
   ("Chest"), AlwaysSpawn_NormalChest, AlwaysSpawn_RareChest ("Rare Chest"), B_TieredChest_Relics ("Sprite Chest"),
   buried chest, extraction crate. Names: DisplayName in the game files where one exists.
-- Chests respawn, so count search EVENTS: a new searcher, or the search-animation counter going up.
-- Already searched when first seen = "carried" (searched before it came into view), not counted.
-- Broken = searcher stamped + destroyed at the same moment without `bAlreadySearched`, or destroyed < 1 s after an
-  "opened" event.
-- Chests have no world location (static actors); positions come from the searcher's pawn.
+- **Chest audit, 28 Nov 2026 (156 season-43 replays, CLI `chest-audit`, `chest-raw`, `recount`, `loot-bursts`):**
+  - A chest is keyed by its own permanent object name (`Tiered_Chest_Athena_C_UAID_...`, kept by the reader in
+    `ActorOwnPath`), NOT the replay's object id: a chest that leaves view and comes back gets a new id (most "already
+    searched when first seen" chests were these re-sightings; keying by name stops double counting them).
+  - `SearchingPawn` is stamped when a search STARTS (and some ability stamps several chests at once with no search): a
+    search is credited only once the chest shows `bAlreadySearched` or `bDestroyed`.
+  - The library's `bAlreadySearched`/`bDestroyed`/`SearchAnimationCount` are plain values that read false/0 when NOT
+    sent. `TrackedChest` re-declares them nullable so "not in this update" and "sent as false" differ. A refill = searched
+    SENT as false.
+  - After a refill the same searcher (its id isn't re-sent when unchanged) is credited again only with evidence: the id
+    re-sent or the animation counter going up. A refilled chest later destroyed by nobody stamped is not credited.
+  - A chest first seen already searched, never credited before = `Late` (searched out of view: mostly far teammates).
+    The analyzer ties it to that pawn's own search flag (`SearchStarts`, sent at any distance) shortly before, so its
+    time and place are real and `TeamEstimate.Unseen` doesn't count that search twice.
+  - Result: me 2,697 -> 2,789 chests (+3.4%: re-opens after refills, cancelled starts dropped), team seen 2,804 -> 3,526
+    with unseen-team marks 1,834 -> 1,486. No chest kind is missing (scan-paths: the lighthouse treasure chests spawn as
+    normal Tiered/Rare chests).
+- Broken = destroyed without being searched (at the credit, or within 1 s after it).
+- Chests have no world location (static actors); positions come from the searcher's pawn. A chest broken from range
+  drops its loot at the chest: for a broken chest with nothing within 7 m, `LootMatcher` takes the loot packet that
+  arrived within 0.15 s of the break and lies within 150 m of the shooter (28 Nov: today's breaks without loot 7 -> 2,
+  loot found 10-149 m away).
 - Team chests: the same events for teammates' pawns. Only what my client could see: a minimum.
 
 ## Loot per chest (`LootMatcher.cs`)

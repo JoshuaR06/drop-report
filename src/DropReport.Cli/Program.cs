@@ -238,6 +238,231 @@ if (args.Length >= 3 && args[0] == "prize-moments")
     }
     return 0;
 }
+if (args.Length >= 3 && args[0] == "recount")
+{
+    // research: count searches per CHEST (its permanent name; the replay id changes when a chest comes back into view):
+    // one credit when a chest becomes searched/destroyed with X as searcher, again only after the chest was reset (refill).
+    var rs = Directory.GetFiles(args[1], "*.replay").Where(f => File.GetLastWriteTime(f) >= DateTime.Parse(args[2])).OrderBy(f => f).ToList();
+    var T = new Dictionary<string, int>(); void Add(string k, int n) => T[k] = T.GetValueOrDefault(k) + n;
+    Console.WriteLine("replay                 me old->new  team old->new | me: late-new refill dropped-unfinished dbl-old | team: late-new");
+    foreach (var f in rs)
+    {
+        var r = new DropReport.Replay.MatchReader(Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance) { AuditChests = true };
+        try { r.ReadReplay(f); } catch { continue; }
+        var myPawns = r.PawnGuidToState.Where(kv => kv.Value == r.RecorderState).Select(kv => kv.Key).ToHashSet();
+        r.StateTeam.TryGetValue(r.RecorderState ?? 0, out var myTeam);
+        int Role(uint pawn) => myPawns.Contains(pawn) ? 0
+            : r.PawnGuidToState.TryGetValue(pawn, out var st) && st != null && r.StateTeam.TryGetValue(st.Value, out var tm) && tm == myTeam ? 1 : 2;
+        var bus = myPawns.Select(p => r.BusJumpAt.TryGetValue(p, out var bt) ? bt : (float?)null).Where(x => x != null).Min() ?? 0f;
+        string Key(uint? g) => g is uint x ? (r.ActorOwnPath.TryGetValue(x, out var p) ? p : $"#{x}") : null;
+        var old = r.Chests.Events.Where(e => e.Kind != "carried" && Role(e.Pawn) <= 1 && e.T >= bus).ToList();
+        int oldMe = old.Count(e => Role(e.Pawn) == 0), oldTeam = old.Count - oldMe;
+        var dblOld = old.Where(e => Role(e.Pawn) == 0).GroupBy(e => Key(e.Guid)).Sum(g => { var ts = g.Select(e => e.T).OrderBy(t => t).ToList(); return ts.Zip(ts.Skip(1)).Count(z => z.Second - z.First < 60); });
+        // new rule over the raw log, per chest name
+        var state = new Dictionary<string, (uint searcher, bool done, bool credited, bool reset, uint anim)>();
+        int newMe = 0, newTeam = 0, lateMe = 0, lateTeam = 0, refillMe = 0;
+        foreach (var u in r.ChestLog.Where(x => x.Guid != null && x.Class != "AmmoBox" && x.Class != "FishingBarrel").OrderBy(x => x.T))
+        {
+            var k = Key(u.Guid); state.TryGetValue(k, out var s); var seenBefore = state.ContainsKey(k);
+            var resent = false;
+            if (u.Pawn is uint p) { if (p != s.searcher) { s.credited = false; s.reset = false; } if (p != 0) resent = true; s.searcher = p; }
+            var doneNow = u.Searched || u.Destroyed;
+            if (!doneNow && s.done) { s.done = false; s.credited = false; s.reset = true; }        // reset / refill
+            // after a reset, the same searcher is credited again only with evidence of a new search: its id re-sent or the
+            // search-animation counter going up (a refilled chest destroyed later by an unknown hand is not theirs)
+            var evidence = !s.reset || resent || u.Anim > s.anim;
+            if (doneNow && !s.credited && s.searcher != 0 && u.T >= bus && evidence)
+            {
+                var role = Role(s.searcher);
+                if (role <= 1)
+                {
+                    var hadOld = old.Any(e => Key(e.Guid) == k && e.Pawn == s.searcher && Math.Abs(e.T - u.T) < 6);
+                    if (role == 0) { newMe++; if (!hadOld) { if (!seenBefore || !old.Any(e => Key(e.Guid) == k && e.Pawn == s.searcher)) lateMe++; else refillMe++; } }
+                    else { newTeam++; if (!hadOld && !old.Any(e => Key(e.Guid) == k && e.Pawn == s.searcher)) lateTeam++; }
+                }
+                s.credited = true; s.reset = false;
+            }
+            s.done = doneNow; s.anim = u.Anim;
+            state[k] = s;
+        }
+        var unfinishedMe = oldMe - (newMe - lateMe - refillMe);
+        Console.WriteLine($"{Path.GetFileNameWithoutExtension(f)[14..],-22} {oldMe,3} -> {newMe,-3}  {oldTeam,3} -> {newTeam,-3} | {lateMe,3} {refillMe,3} {unfinishedMe,3} {dblOld,3} | {lateTeam,3}");
+        Add("me old", oldMe); Add("me new", newMe); Add("team old", oldTeam); Add("team new", newTeam); Add("me late-new", lateMe); Add("me refill re-open", refillMe);
+        Add("me old not in new (unfinished/dupe)", unfinishedMe); Add("me old counted twice <60 s same chest", dblOld); Add("team late-new", lateTeam);
+    }
+    Console.WriteLine($"\n{rs.Count} replays"); foreach (var kv in T) Console.WriteLine($"{kv.Value,7}  {kv.Key}");
+    return 0;
+}
+if (args.Length >= 3 && args[0] == "loot-bursts")
+{
+    // research: chest-loot bursts (pickups tossed from a container in one packet) within 7 m of ME that no counted search of mine
+    // claims, vs chests that first appear already searched by me: loot-bursts <folder> <since>
+    var rs = Directory.GetFiles(args[1], "*.replay").Where(f => File.GetLastWriteTime(f) >= DateTime.Parse(args[2])).OrderBy(f => f).ToList();
+    int tCounted = 0, tMatched = 0, tFree = 0, tLate = 0, tDup = 0;
+    foreach (var f in rs)
+    {
+        var r = new DropReport.Replay.MatchReader(Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance) { AuditChests = true };
+        try { r.ReadReplay(f); } catch { continue; }
+        var myPawns = r.PawnGuidToState.Where(kv => kv.Value == r.RecorderState).Select(kv => kv.Key).ToHashSet();
+        var bus = myPawns.Select(p => r.BusJumpAt.TryGetValue(p, out var bt) ? bt : (float?)null).Where(x => x != null).Min() ?? 0f;
+        var all = r.AllPickups.ToList(); var used = new HashSet<DropReport.Replay.PickupState>();
+        var mine = r.Chests.Events.Where(e => e.Kind != "carried" && myPawns.Contains(e.Pawn) && e.T >= bus).OrderBy(e => e.T).ToList();
+        var matched = 0;
+        foreach (var e in mine) if (r.PositionAt(new[] { e.Pawn }, e.T) is { } pos && DropReport.Analysis.LootMatcher.For(e.T, pos.x, pos.y, all, used).Items.Count > 0) matched++;
+        // free bursts: tossed pickups not claimed, clustered by first-seen (< 0.03 s), with an item within 7 m of me at that moment
+        var free = all.Where(p => p.Tossed && !used.Contains(p) && p.FirstSeen >= bus).OrderBy(p => p.FirstSeen).ToList();
+        var bursts = new List<List<DropReport.Replay.PickupState>>();
+        foreach (var p in free) { if (bursts.Count > 0 && p.FirstSeen - bursts[^1][^1].FirstSeen < 0.03) bursts[^1].Add(p); else bursts.Add(new() { p }); }
+        var nearMe = bursts.Where(b => r.PositionAt(myPawns, b[0].FirstSeen, 1.5) is { } m && b.SelectMany(p => new[] { p.InitPos, p.FirstPos, p.RestPos, p.FinalPos, p.LastPos })
+            .Where(v => v != null && !(v.X == 0 && v.Y == 0)).Any(v => new[] { 1f, 10f }.Any(k => Math.Sqrt(Math.Pow(v.X * k - m.x, 2) + Math.Pow(v.Y * k - m.y, 2)) < 700))).ToList();
+        // double-count check: each level-placed chest has its own permanent name; is a late-assigned chest one we already counted?
+        string PathOf(uint? g) => g is uint x && r.ActorOwnPath.TryGetValue(x, out var pth) ? pth : null;
+        var countedPaths = mine.Select(e => PathOf(e.Guid)).Where(p => p != null).ToHashSet();
+        var lateList = r.ChestLog.Where(x => x.Guid != null).GroupBy(x => x.Guid.Value).Where(g =>
+        {
+            var u0 = g.OrderBy(x => x.T).First();
+            return u0.Pawn is uint p && myPawns.Contains(p) && (u0.Searched || u0.Destroyed) && u0.T >= bus
+                && !r.Chests.Events.Any(e => e.Guid == g.Key && e.Kind != "carried" && myPawns.Contains(e.Pawn));
+        }).Select(g => g.Key).ToList();
+        var late = lateList.Count;
+        var lateDup = lateList.Count(g => PathOf(g) is string pth && countedPaths.Contains(pth));
+        var lateNoName = lateList.Count(g => PathOf(g) == null);
+        var lateRepeat = lateList.Select(g => PathOf(g)).Where(p => p != null).GroupBy(p => p).Sum(gp => gp.Count() - 1);
+        var guidsPerName = r.ActorOwnPath.Where(kv => kv.Value.Contains("Chest")).GroupBy(kv => kv.Value).Count(gp => gp.Count() > 1);
+        Console.WriteLine($"{Path.GetFileNameWithoutExtension(f)[14..],-22} my counted {mine.Count,3} (loot {matched,3}) | late-assigned to me {late,3}: same chest as a counted one {lateDup}, repeats among late {lateRepeat}, no name {lateNoName} | chest names with 2+ ids {guidsPerName}");
+        tCounted += mine.Count; tMatched += matched; tFree += nearMe.Count; tLate += late; tDup += lateDup + lateRepeat;
+    }
+    Console.WriteLine($"\n{rs.Count} replays: my counted {tCounted} (with loot {tMatched}); late-assigned to me {tLate}, of which duplicates {tDup}");
+    return 0;
+}
+if (args.Length >= 3 && args[0] == "chest-raw")
+{
+    // research: every raw update of the chests that changed within 3 s of <t>: chest-raw <replay> <t>
+    var r = new DropReport.Replay.MatchReader(Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance) { AuditChests = true };
+    r.ReadReplay(args[1]); var t0 = float.Parse(args[2], System.Globalization.CultureInfo.InvariantCulture);
+    var myPawns = r.PawnGuidToState.Where(kv => kv.Value == r.RecorderState).Select(kv => kv.Key).ToHashSet();
+    var guids = r.ChestLog.Where(x => Math.Abs(x.T - t0) < 3 && x.Guid != null).Select(x => x.Guid.Value).Distinct().ToList();
+    foreach (var g in guids)
+    {
+        var loc = r.ActorSpawnLoc.TryGetValue(g, out var cl) ? cl : null;
+        string near = "";
+        if (loc != null)
+        {
+            var track = r.PawnTracks.Where(kv => myPawns.Contains(kv.Key)).SelectMany(kv => kv.Value).OrderBy(p => p.t).ToList();
+            var close = track.Select(p => (p.t, d: Math.Sqrt(Math.Pow(p.x - loc.X, 2) + Math.Pow(p.y - loc.Y, 2)) / 100)).ToList();
+            var first = close.FirstOrDefault(p => p.d < 6);
+            near = $" at ({loc.X:0},{loc.Y:0}); me within 6 m first at {(first.t > 0 ? $"{first.t:0.0}s" : "never")}, closest {close.Min(p => p.d):0} m";
+        }
+        Console.WriteLine($"chest {g}:{near} path={r.ActorOwnPath.GetValueOrDefault(g) ?? "-"}");
+        foreach (var u in r.ChestLog.Where(x => x.Guid == g)) Console.WriteLine($"   {u.T,7:0.00}s ch{u.Channel} {u.Class} pawn={(u.Pawn == null ? "-" : u.Pawn == 0 ? "0" : myPawns.Contains(u.Pawn.Value) ? $"ME({u.Pawn})" : u.Pawn.ToString())} anim={u.Anim} destroyed={u.Destroyed} searched={u.Searched}  SENT: searched={u.SearchedSent?.ToString() ?? "-"} destroyed={u.DestroyedSent?.ToString() ?? "-"} anim={u.AnimSent?.ToString() ?? "-"}");
+        foreach (var e in r.Chests.Events.Where(e => e.Guid == g)) Console.WriteLine($"   event {e.T:0.00}s {e.Kind} by {(myPawns.Contains(e.Pawn) ? "ME" : e.Pawn.ToString())}");
+    }
+    var mp = r.PositionAt(myPawns, t0); Console.WriteLine($"me at {mp}");
+    r.StateTeam.TryGetValue(r.RecorderState ?? 0, out var myTeam);
+    foreach (var p in r.ChestLog.Where(x => Math.Abs(x.T - t0) < 3 && x.Pawn is > 0).Select(x => x.Pawn.Value).Distinct())
+    {
+        var st = r.PawnGuidToState.GetValueOrDefault(p); var team = st != null && r.StateTeam.TryGetValue(st.Value, out var tm) ? tm : -1;
+        Console.WriteLine($"pawn {p}: {(myPawns.Contains(p) ? "ME" : team == myTeam ? "teammate" : $"team {team}")}, state {st}");
+    }
+    Console.WriteLine("my pawns: " + string.Join(",", myPawns));
+    if (mp is { } mm)
+    {
+        var lm = DropReport.Analysis.LootMatcher.For(t0, mm.x, mm.y, r.AllPickups.ToList(), new());
+        Console.WriteLine($"loot matcher at {t0}s: {lm.Items.Count} items [{string.Join(", ", lm.Items.Select(p => p.Item))}] at ({lm.Cx},{lm.Cy})");
+    }
+    if (mp is { } m0)
+        foreach (var pk in r.AllPickups.Where(p => p.FirstSeen > t0 - 20 && p.FirstSeen < t0 + 10 && p.FirstPos != null
+                                                   && Math.Sqrt(Math.Pow(p.FirstPos.X - m0.x, 2) + Math.Pow(p.FirstPos.Y - m0.y, 2)) < 2500).OrderBy(p => p.FirstSeen))
+            Console.WriteLine($"   pickup {pk.Item} first {pk.FirstSeen:0.0}s at {Math.Sqrt(Math.Pow(pk.FirstPos.X - m0.x, 2) + Math.Pow(pk.FirstPos.Y - m0.y, 2)) / 100:0} m, picked {(pk.PickedAt is float pa ? $"{pa:0.0}s by {(pk.PickupTarget is uint pt && myPawns.Contains(pt) ? "ME" : pk.PickupTarget?.ToString())}" : "no")}, tossed={pk.Tossed}");
+    var raw = r.PawnTracks.Where(kv => myPawns.Contains(kv.Key)).SelectMany(kv => kv.Value).Where(p => p.t > t0 - 15 && p.t < t0 + 5).OrderBy(p => p.t).ToList();
+    Console.WriteLine("raw track: " + string.Join(" ", raw.Select(p => $"{p.t:0.0}")));
+    var gaps = r.PawnTracks.Where(kv => myPawns.Contains(kv.Key)).SelectMany(kv => kv.Value).OrderBy(p => p.t).ToList();
+    Console.WriteLine("track gaps > 3 s: " + string.Join(" ", gaps.Zip(gaps.Skip(1)).Where(z => z.Second.t - z.First.t > 3).Select(z => $"{z.First.t:0}-{z.Second.t:0}({Math.Sqrt(Math.Pow(z.Second.x - z.First.x, 2) + Math.Pow(z.Second.y - z.First.y, 2)) / 100:0}m)")));
+    for (var t = t0 - 130; t <= t0 + 5; t += 5) Console.Write($"{t:0}:{r.PositionAt(myPawns, t, 3)?.ToString() ?? "?"}  ");
+    Console.WriteLine();
+    return 0;
+}
+if (args.Length >= 3 && args[0] == "chest-audit")
+{
+    // research: every chest state change the counter did NOT turn into a counted search, per replay: chest-audit <folder> <since> [--detail]
+    var rs = Directory.GetFiles(args[1], "*.replay").Where(f => File.GetLastWriteTime(f) >= DateTime.Parse(args[2])).OrderBy(f => f).ToList();
+    var detail = args.Contains("--detail");
+    var tot = new Dictionary<string, int>();
+    void Add(string k, int n) => tot[k] = tot.GetValueOrDefault(k) + n;
+    Console.WriteLine("replay                 counted(me/team) | carriedTeam(noPrior) carriedTeam(prior) | destroyedNoSearcher | sameSearcherAgain | searchedNoEvent | classes");
+    foreach (var f in rs)
+    {
+        var r = new DropReport.Replay.MatchReader(Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance) { AuditChests = true };
+        try { r.ReadReplay(f); } catch (Exception e) { Console.WriteLine($"{Path.GetFileName(f)}: {e.Message}"); continue; }
+        var myPawns = r.PawnGuidToState.Where(kv => kv.Value == r.RecorderState).Select(kv => kv.Key).ToHashSet();
+        r.StateTeam.TryGetValue(r.RecorderState ?? 0, out var myTeam);
+        int Role(uint pawn) => myPawns.Contains(pawn) ? 0
+            : r.PawnGuidToState.TryGetValue(pawn, out var st) && st != null && r.StateTeam.TryGetValue(st.Value, out var tm) && tm == myTeam ? 1 : 2;
+        var bus = myPawns.Select(p => r.BusJumpAt.TryGetValue(p, out var bt) ? bt : (float?)null).Where(x => x != null).Min() ?? 0f;
+        var counted = r.Chests.Events.Where(e => e.Kind != "carried" && Role(e.Pawn) <= 1 && e.T >= bus).ToList();
+        int cMe = counted.Count(e => Role(e.Pawn) == 0), cTeam = counted.Count - cMe;
+        int carriedNoPrior = 0, carriedPrior = 0, destroyedNoPawn = 0, sameAgain = 0, searchedNoEvent = 0;
+        var notes = new List<string>();
+        // completed = the chest shows searched or destroyed within 5 s of the counted event; mass = same pawn stamped 3+ chests within 0.5 s
+        bool Completed(DropReport.Replay.SearchEvent e) => r.ChestLog.Any(x => x.Guid == e.Guid && x.T >= e.T - 0.05f && x.T <= e.T + 5 && (x.Searched || x.Destroyed));
+        bool Mass(DropReport.Replay.SearchEvent e) => r.Chests.Events.Count(o => o.Pawn == e.Pawn && Math.Abs(o.T - e.T) <= 0.5f) >= 3;
+        foreach (var e in counted)
+        {
+            var who = Role(e.Pawn) == 0 ? "me" : "team";
+            if (!Completed(e)) Add($"counted {who} but chest never showed searched/destroyed", 1);
+            if (Mass(e)) Add($"counted {who} in a mass stamp (3+ chests in 0.5 s)", 1);
+        }
+        var carriedMeDone = 0; var carriedMateDone = 0;
+        foreach (var grp in r.ChestLog.Where(x => x.Guid != null).GroupBy(x => x.Guid.Value))
+        {
+            var ups = grp.OrderBy(x => x.T).ToList();
+            uint lastPawn = 0; bool sawZero = false, everPawn = false, wasDestroyed = false, wasSearched = false; uint? lastChannel = null;
+            foreach (var u in ups)
+            {
+                var first = u.Channel != lastChannel; lastChannel = u.Channel;
+                var who = u.Pawn is uint p && p != 0 ? p : 0u;
+                bool EventNear(float t) => r.Chests.Events.Any(e => e.Guid == grp.Key && Math.Abs(e.T - t) < 1.0f && e.Kind != "carried");
+                if (first && who != 0 && Role(who) <= 1 && u.T >= bus)
+                {
+                    var prior = r.Chests.Events.Any(e => e.Guid == grp.Key && e.Pawn == who && e.T < u.T && e.Kind != "carried");
+                    var later = r.Chests.Events.Any(e => e.Guid == grp.Key && e.Pawn == who && e.T >= u.T && e.T < u.T + 15 && e.Kind != "carried");
+                    if (prior || later) carriedPrior++;
+                    else
+                    {
+                        carriedNoPrior++;
+                        if (u.Searched || u.Destroyed) { if (Role(who) == 0) carriedMeDone++; else carriedMateDone++; }
+                        var mp = r.PositionAt(myPawns, u.T); var wp = r.PositionAt(new[] { who }, u.T);
+                        var dist = mp != null && wp != null ? Math.Sqrt(Math.Pow(mp.Value.x - wp.Value.x, 2) + Math.Pow(mp.Value.y - wp.Value.y, 2)) / 100 : double.NaN;
+                        notes.Add($"  {u.T,6:0.0}s carried-by-{(Role(who) == 0 ? "me" : "mate")} {u.Class} destroyed={u.Destroyed} searched={u.Searched} anim={u.Anim} searcher {dist:0} m from me");
+                    }
+                }
+                if (u.Pawn == 0) sawZero = true;
+                if (who != 0)
+                {
+                    if (!first && who == lastPawn && sawZero && !EventNear(u.T)) { sameAgain++; notes.Add($"  {u.T,6:0.0}s same-searcher-again {(Role(who) <= 1 ? (Role(who) == 0 ? "me" : "mate") : "other")} {u.Class}"); }
+                    lastPawn = who; sawZero = false; everPawn = true;
+                }
+                if (u.Destroyed && !wasDestroyed && !everPawn && u.T >= bus && u.Class != "AmmoBox")
+                {
+                    destroyedNoPawn++;
+                    var hitters = r.Hits.Where(h => (h.HitActor == grp.Key || h.NonPlayerHitActor == grp.Key) && h.T <= u.T + 0.5f && h.T >= u.T - 20)
+                                        .Select(h => h.ChannelActor is uint ca ? (Role(ca) switch { 0 => "me", 1 => "mate", _ => "other" }) : "?").Distinct();
+                    notes.Add($"  {u.T,6:0.0}s destroyed-no-searcher {u.Class} first={first} hit by [{string.Join(",", hitters)}]");
+                }
+                if (u.Searched && !wasSearched && !first && !EventNear(u.T) && u.T >= bus && u.Class != "AmmoBox") { searchedNoEvent++; notes.Add($"  {u.T,6:0.0}s searched-flag-no-event {u.Class} pawn={(lastPawn == 0 ? "none" : Role(lastPawn) switch { 0 => "me", 1 => "mate", _ => "other" })}"); }
+                wasDestroyed |= u.Destroyed; wasSearched = u.Searched;
+            }
+        }
+        var classes = string.Join(",", r.ChestLog.GroupBy(x => x.Class).Select(g => $"{g.Key}:{g.Select(x => x.Guid).Distinct().Count()}"));
+        Console.WriteLine($"{Path.GetFileNameWithoutExtension(f)[14..],-22} {cMe,3}/{cTeam,-3} | {carriedNoPrior,4} {carriedPrior,4} | {destroyedNoPawn,4} | {sameAgain,4} | {searchedNoEvent,4} | {classes}");
+        if (detail) foreach (var n in notes.Where(n => !n.Contains("other"))) Console.WriteLine(n);
+        Add("counted me", cMe); Add("counted team", cTeam); Add("carried by team, no earlier count", carriedNoPrior); Add("carried by team, counted earlier", carriedPrior);
+        Add("carried, already searched, by ME (uncounted)", carriedMeDone); Add("carried, already searched, by a teammate (uncounted)", carriedMateDone);
+        Add("destroyed with no searcher", destroyedNoPawn); Add("same searcher again after reset, no event", sameAgain); Add("searched flag without event", searchedNoEvent);
+    }
+    Console.WriteLine($"\n{rs.Count} replays"); foreach (var kv in tot) Console.WriteLine($"{kv.Value,7}  {kv.Key}");
+    return 0;
+}
 if (args.Length >= 4 && args[0] == "scan-paths")
 {
     // research: which replays reference asset paths matching a regex (e.g. chest classes): scan-paths <folder> <since> <regex>

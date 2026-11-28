@@ -14,6 +14,9 @@ public sealed class PickupState
     public FVector InitPos, FinalPos, FirstPos, LastPos, RestPos; public uint? PickupTarget; public float? PickedAt; public uint? DroppedBy; public float? ClosedAt;
 }
 
+public sealed record ChestRaw(float T, uint Channel, uint? Guid, string Class, uint? Pawn, uint Anim, bool Destroyed, bool Searched,
+                             bool? SearchedSent = null, bool? DestroyedSent = null, uint? AnimSent = null);
+
 public sealed class DamageHit
 {
     public float T; public uint? ChannelActor; public uint? HitActor, NonPlayerHitActor, SourceWeapon;
@@ -30,6 +33,13 @@ public sealed class MatchReader : FortniteReplayReader.ReplayReader
     public MatchReader(ILogger logger) : base(logger, ParseMode.Debug, new HashSet<Type> { typeof(Chest) }) { }
 
     public ChestTracker Chests { get; } = new();
+    /// <summary>Research (chest-audit): every raw update on a chest actor, with SearchingPawn as sent (null = not in this update).</summary>
+    public bool AuditChests { get; set; }
+    public List<ChestRaw> ChestLog { get; } = new();
+    /// <summary>Research (chest-audit): where an actor was when its channel opened (spawned/dynamic actors only).</summary>
+    public Dictionary<uint, FVector> ActorSpawnLoc { get; } = new();
+    /// <summary>Research (chest-audit): the actor's own object path (level-placed actors have one), to spot the same chest under two ids.</summary>
+    public Dictionary<uint, string> ActorOwnPath { get; } = new();
     public Dictionary<uint, uint> ChannelToGuid { get; } = new();          // channel -> actor guid
     public Dictionary<uint, uint?> PawnGuidToState { get; } = new();       // pawn guid -> player state guid
     public uint? RecorderState { get; private set; }                         // replay owner's player state guid
@@ -85,7 +95,7 @@ public sealed class MatchReader : FortniteReplayReader.ReplayReader
     private void NoteReset(uint? guid, TrackedChest c)
     {
         if (guid is not uint g) return;
-        if (c.bAlreadySearched) _searchedAt.TryAdd(g, CurrentTimeSeconds);
+        if (c.bAlreadySearched == true) _searchedAt.TryAdd(g, CurrentTimeSeconds);
         else if (c.SearchingPawn == 0 && _searchedAt.Remove(g, out var at)) Resets.Add((g, c.GetType().Name, at, CurrentTimeSeconds));
     }
 
@@ -171,6 +181,8 @@ public sealed class MatchReader : FortniteReplayReader.ReplayReader
         if (_pickups.Remove(channelIndex, out var oldp)) _closedPickups.Add(oldp);   // channel reuse: a new actor
         Chests.Reset(channelIndex);
         if (actor != null) ChannelToGuid[channelIndex] = actor.Value;
+        if (AuditChests && actor != null && Channels[channelIndex]?.Actor?.Location is FVector al) ActorSpawnLoc[actor.Value] = al;
+        if (actor != null && GuidPaths.TryGetValue(actor.Value, out var own)) ActorOwnPath[actor.Value] = own;
         var arch = Channels[channelIndex]?.Actor?.Archetype?.Value;
         if (actor != null && arch != null && GuidPaths.TryGetValue(arch.Value, out var path))
         {
@@ -195,8 +207,12 @@ public sealed class MatchReader : FortniteReplayReader.ReplayReader
         switch (exportGroup)
         {
             case BaseContainer c:
-                Chests.Update(channelIndex, guid, c.GetType().Name, (c as TrackedChest)?.SearchingPawn ?? 0, c.SearchAnimationCount,
-                              c.bDestroyed, c.bAlreadySearched, CurrentTimeSeconds);
+                if (AuditChests) ChestLog.Add(new ChestRaw(CurrentTimeSeconds, channelIndex, guid, c.GetType().Name, (c as TrackedChest)?.SearchingPawn,
+                                                           c.SearchAnimationCount, c.bDestroyed, c.bAlreadySearched,
+                                                           (c as TrackedChest)?.bAlreadySearched, (c as TrackedChest)?.bDestroyed, (c as TrackedChest)?.SearchAnimationCount));
+                if (c is TrackedChest tch)
+                    Chests.Update(channelIndex, guid, guid is uint cg ? ActorOwnPath.GetValueOrDefault(cg) : null, c.GetType().Name, tch.SearchingPawn,
+                                  tch.SearchAnimationCount, tch.bDestroyed, tch.bAlreadySearched, CurrentTimeSeconds);
                 if (CollectPaths && c is TrackedChest tc) { NoteLook(guid, tc); NoteReset(guid, tc); }
                 break;
             case PlayerPawn pawn when guid is uint pg:

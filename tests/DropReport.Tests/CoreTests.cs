@@ -7,31 +7,35 @@ namespace DropReport.Tests;
 
 public class ChestTrackerTests
 {
+    // Update(channel, guid, chestId, class, pawn as sent, anim as sent, destroyed as sent, searched as sent, t); null = not in this update
+    const string A = "Tiered_Chest_Athena_C_UAID_A";
+
     [Fact]
-    public void Chest_already_searched_when_first_seen_is_carried_not_counted()
+    public void New_searcher_then_searched_is_opened()
     {
         var t = new ChestTracker();
-        t.Update(1, 100, "TrackedChest", pawnNow: 7, animCount: 1, destroyed: false, alreadySearched: true, t: 10);
-        Assert.Single(t.Events);
-        Assert.Equal("carried", t.Events[0].Kind);
+        t.Update(1, 100, A, "TrackedChest", null, null, null, null, 10);      // seen, untouched
+        t.Update(1, 100, A, "TrackedChest", 7, 1, null, true, 12);            // searched by pawn 7
+        Assert.Equal("opened", Assert.Single(t.Events).Kind);
+        Assert.Equal(7u, t.Events[0].Pawn);
+        Assert.False(t.Events[0].Late);
     }
 
     [Fact]
-    public void New_searcher_after_first_sight_is_opened()
+    public void Started_but_never_finished_is_not_counted()
     {
         var t = new ChestTracker();
-        t.Update(1, 100, "TrackedChest", 0, 0, false, false, 10);          // seen, untouched
-        t.Update(1, 100, "TrackedChest", 7, 1, false, true, 12);           // searched by pawn 7
-        Assert.Equal("opened", Assert.Single(t.Events).Kind);
-        Assert.Equal(7u, t.Events[0].Pawn);
+        t.Update(1, 100, A, "TrackedChest", null, null, null, null, 10);
+        t.Update(1, 100, A, "TrackedChest", 7, null, null, null, 11);         // searcher stamped at the start, search cancelled
+        Assert.Empty(t.Events);
     }
 
     [Fact]
     public void Searcher_and_destroyed_without_search_is_broken()
     {
         var t = new ChestTracker();
-        t.Update(1, 100, "TrackedChest", 0, 0, false, false, 10);
-        t.Update(1, 100, "TrackedChest", 7, 0, destroyed: true, alreadySearched: false, t: 11);
+        t.Update(1, 100, A, "TrackedChest", null, null, null, null, 10);
+        t.Update(1, 100, A, "TrackedChest", 7, null, true, null, 11);
         Assert.Equal("broken", Assert.Single(t.Events).Kind);
     }
 
@@ -39,30 +43,64 @@ public class ChestTrackerTests
     public void Destroyed_within_a_second_of_opened_becomes_broken()
     {
         var t = new ChestTracker();
-        t.Update(1, 100, "TrackedChest", 0, 0, false, false, 10);
-        t.Update(1, 100, "TrackedChest", 7, 0, false, false, 11);
-        t.Update(1, 100, "TrackedChest", 7, 0, true, false, 11.5f);
+        t.Update(1, 100, A, "TrackedChest", null, null, null, null, 10);
+        t.Update(1, 100, A, "TrackedChest", 7, 1, null, true, 11);
+        t.Update(1, 100, A, "TrackedChest", null, null, true, false, 11.5f);
         Assert.Equal("broken", Assert.Single(t.Events).Kind);
     }
 
     [Fact]
-    public void Respawned_chest_counts_each_search()
+    public void Refill_reopen_by_the_same_searcher_counts_with_evidence()
     {
         var t = new ChestTracker();
-        t.Update(1, 100, "RelicChest", 0, 0, false, false, 10);
-        t.Update(1, 100, "RelicChest", 7, 1, false, true, 11);
-        t.Update(1, 100, "RelicChest", 7, 2, false, true, 200);            // same pawn, animation counter up again
+        t.Update(1, 100, A, "TrackedChest", null, null, null, null, 10);
+        t.Update(1, 100, A, "TrackedChest", 7, 1, null, true, 11);
+        t.Update(1, 100, A, "TrackedChest", null, 0, null, false, 130);       // refill: searched sent as false
+        t.Update(1, 100, A, "TrackedChest", null, 1, null, true, 180);        // same searcher (not re-sent), counter up
         Assert.Equal(2, t.Events.Count(e => e.Kind == "opened"));
     }
 
     [Fact]
-    public void Channel_reuse_resets_state()
+    public void Refilled_chest_destroyed_later_without_evidence_is_not_the_old_searchers()
     {
         var t = new ChestTracker();
-        t.Update(1, 100, "TrackedChest", 0, 0, false, false, 10);
+        t.Update(1, 100, A, "TrackedChest", null, null, null, null, 10);
+        t.Update(1, 100, A, "TrackedChest", 7, 1, null, true, 11);
+        t.Update(1, 100, A, "TrackedChest", null, 0, null, false, 130);
+        t.Update(1, 100, A, "TrackedChest", null, null, true, null, 200);     // destroyed, nobody stamped
+        Assert.Single(t.Events);
+    }
+
+    [Fact]
+    public void Update_without_the_searched_field_is_not_a_refill()
+    {
+        var t = new ChestTracker();
+        t.Update(1, 100, A, "TrackedChest", null, null, null, null, 10);
+        t.Update(1, 100, A, "TrackedChest", 7, 1, null, true, 11);
+        t.Update(1, 100, A, "TrackedChest", null, null, null, null, 13);      // some other field changed
+        t.Update(1, 100, A, "TrackedChest", null, null, true, null, 60);      // later destroyed
+        Assert.Single(t.Events);
+    }
+
+    [Fact]
+    public void Chest_back_in_view_under_a_new_id_is_not_counted_again()
+    {
+        var t = new ChestTracker();
+        t.Update(1, 100, A, "TrackedChest", null, null, null, null, 10);
+        t.Update(1, 100, A, "TrackedChest", 7, 1, null, true, 11);
         t.Reset(1);
-        t.Update(1, 200, "TrackedChest", 9, 1, false, true, 20);           // new actor on the channel: first sight
-        Assert.Equal("carried", Assert.Single(t.Events).Kind);
+        t.Update(5, 300, A, "TrackedChest", 7, 1, null, true, 90);            // same chest (same name), new replay id
+        Assert.Single(t.Events);
+    }
+
+    [Fact]
+    public void Chest_first_seen_already_searched_counts_once_as_late()
+    {
+        var t = new ChestTracker();
+        t.Update(1, 100, A, "TrackedChest", 9, 1, null, true, 20);
+        var e = Assert.Single(t.Events);
+        Assert.True(e.Late);
+        Assert.Equal(9u, e.Pawn);
     }
 }
 
