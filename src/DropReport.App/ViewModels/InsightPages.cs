@@ -146,14 +146,25 @@ public sealed partial class TreasureViewModel : ViewModelBase, IRefreshable
         {
             var s = next.StartUtc.ToLocalTime(); var e = next.EndUtc.ToLocalTime();
             BoostTitle = live != null ? $"Treasure Hours: on now, until {e:h:mm tt}" : $"Next Treasure Hours: {s:ddd d MMM}, {s:h:mm}–{e:h:mm tt}";
+            var others = next.Others is { Count: > 0 } ot
+                ? "Also: " + string.Join(", ", ot.Select(kv => $"{kv.Key} {kv.Value:0.#}x")) +
+                  (Treasure.GoldenWeekOn(next.StartUtc) && ot.ContainsKey("Gold outfit") ? $" ({ot["Gold outfit"] * (Treasure.Golden.Boost?.GetValueOrDefault("Gold outfit", 1.0) ?? 1.0):0.#}x for Gold outfits with Golden Week)" : "") + ". "
+                : "Other rewards keep their usual odds. ";
             BoostDetail = $"Token odds {next.Multiplier:0.#}x ({(next.Confirmed ? "Epic's figure" : "as reported; Epic hasn't confirmed this date")}). " +
-                          "Other rewards keep their normal odds. Matches started in a session count as boosted.";
+                          others + "Each chest counts at the boost of the moment you opened it.";
         }
 
-        var reset = Treasure.WeekStartUtc(now).ToLocalTime();
+        var reset = (r.WeeklyFromUtc ?? Treasure.WeekStartUtc(now)).ToLocalTime();
+        var gw = Treasure.Golden;
+        string Per(ChestReward rw)
+        {
+            if (!r.GoldenWeek || !rw.Weekly) return $"1 in {rw.OneIn:N0} per chest";
+            var pool = gw.Pool?.GetValueOrDefault(rw.Name, 1) ?? 1; var boost = gw.Boost?.GetValueOrDefault(rw.Name, 1.0) ?? 1.0;
+            return $"Golden Week: any of {pool}, each 1 in {rw.OneIn / boost:N0} per chest" + (boost > 1 ? $" ({boost:0.#}x)" : "");
+        }
         Rewards = r.Others.Select(o => new MeterLine(o.Reward.Name, (o.Chance * 100).ToString(o.Chance >= 0.995 ? "0" : o.Chance < 0.1 ? "0.0" : "0", ci) + "%", o.Chance,
-            $"1 in {o.Reward.OneIn:N0} per chest · " + (o.Reward.Weekly
-                ? $"this week so far: {o.Rolls:N0} chests since {reset:ddd h:mm tt} (about {r.ChestsPerWeek:N0} a week at your pace)"
+            Per(o.Reward) + " · " + (o.Reward.Weekly
+                ? (r.GoldenWeek ? $"{o.Rolls:N0} chests since Golden Week began {reset:ddd h:mm tt}" : $"this week so far: {o.Rolls:N0} chests since {reset:ddd h:mm tt} (about {r.ChestsPerWeek:N0} a week at your pace)")
                 : $"over your {o.Rolls:N0} chests this season"))).ToList();
 
         // treasure reveals: chests that turned out to hold a treasure, in view of your replay

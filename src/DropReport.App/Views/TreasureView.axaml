@@ -183,7 +183,7 @@
       <Grid ColumnDefinitions="*,48,*">
         <StackPanel>
           <ItemsControl ItemsSource="{Binding Rewards}" ItemTemplate="{StaticResource MeterRow}" />
-          <TextBlock Classes="note" Margin="0,8,0,0" Text="Weekly rewards rotate every Sunday at 14:00 UTC, so their chance counts this week's chests only." />
+          <TextBlock Classes="note" Margin="0,8,0,0" Text="Weekly rewards rotate every Sunday at 14:00 UTC, so their chance counts this week's chests only. In Golden Week (28 Nov to the 5 Dec end event) every week's treasures are back: the chance counts chests since it began, with all five of each and Gold Outfits at 2x." TextWrapping="Wrap" />
         </StackPanel>
         <StackPanel Grid.Column="2">
           <TextBlock Text="CHESTS BY TYPE" Classes="kicker" Margin="0,0,0,4" />

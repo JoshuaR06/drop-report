@@ -523,6 +523,31 @@ public class OddsFileTests
         Assert.Equal(137_500, Treasure.Rewards[0].OneIn);
     }
 }
+public class GoldenWeekTests
+{
+    static ChestReward R(string name) => Treasure.Rewards.First(r => r.Name == name);
+
+    [Fact]
+    public void Golden_week_any_treasure_matches_epics_one_in_21()
+    {
+        var t = new DateTime(2026, 11, 30, 18, 0, 0, DateTimeKind.Utc);          // Golden Week, no Treasure Hours
+        var anyBefore = Treasure.Rewards.Sum(r => 1.0 / r.OneIn);                  // Epic: 1 in 62 normally
+        var anyGolden = Treasure.Rewards.Sum(r => Treasure.MultiplierAt(r, t) / r.OneIn);
+        Assert.InRange(1 / anyBefore, 61, 64);
+        Assert.InRange(1 / anyGolden, 20, 22);
+    }
+
+    [Fact]
+    public void Gold_outfit_is_15x_in_golden_treasure_hours_times_five_outfits()
+    {
+        var th = new DateTime(2026, 11, 28, 20, 0, 0, DateTimeKind.Utc);           // 28 Nov 3 PM ET
+        Assert.Equal(5 * 15.0, Treasure.MultiplierAt(R("Gold outfit"), th));
+        Assert.Equal(1.5, Treasure.MultiplierAt(R(Treasure.Token), th));            // the token gets no Golden Week boost
+        Assert.Equal(1.0, Treasure.MultiplierAt(R(Treasure.Token), new DateTime(2026, 11, 30, 18, 0, 0, DateTimeKind.Utc)));
+        Assert.Equal(1.0, Treasure.MultiplierAt(R("Gold outfit"), new DateTime(2026, 11, 25, 18, 0, 0, DateTimeKind.Utc)));   // before it
+    }
+}
+
 public class TreasureWeekTests
 {
     [Fact]

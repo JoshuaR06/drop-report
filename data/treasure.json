@@ -50,13 +50,20 @@
       "startUtc": "2026-11-07T19:00:00Z",
       "endUtc": "2026-11-07T21:00:00Z",
       "multiplier": 1.5,
-      "confirmed": true
+      "confirmed": true,
+      "others": {
+        "Gold outfit": 7.5,
+        "Vehicle and decal": 10
+      }
     },
     {
       "startUtc": "2026-11-08T02:00:00Z",
       "endUtc": "2026-11-08T04:00:00Z",
       "multiplier": 2,
-      "confirmed": true
+      "confirmed": true,
+      "others": {
+        "Gold outfit": 10
+      }
     },
     {
       "startUtc": "2026-11-14T19:00:00Z",
@@ -86,14 +93,37 @@
       "startUtc": "2026-11-28T19:00:00Z",
       "endUtc": "2026-11-28T21:00:00Z",
       "multiplier": 1.5,
-      "confirmed": true
+      "confirmed": true,
+      "others": {
+        "Gold outfit": 7.5,
+        "Vehicle and decal": 10
+      }
     },
     {
       "startUtc": "2026-11-29T02:00:00Z",
       "endUtc": "2026-11-29T04:00:00Z",
       "multiplier": 1.5,
-      "confirmed": true
+      "confirmed": true,
+      "others": {
+        "Gold outfit": 7.5,
+        "Vehicle and decal": 10
+      }
     }
   ],
-  "updated": "2026-11-25"
+  "updated": "2026-11-28",
+  "goldenWeek": {
+    "startUtc": "2026-11-28T14:00:00Z",
+    "endUtc": "2026-12-05T14:00:00Z",
+    "pool": {
+      "Gold outfit": 5,
+      "Vehicle and decal": 5,
+      "Pickaxe or back bling": 5,
+      "Jam track": 5,
+      "Loading screen": 5
+    },
+    "boost": {
+      "Gold outfit": 2
+    },
+    "confirmed": true
+  }
 }

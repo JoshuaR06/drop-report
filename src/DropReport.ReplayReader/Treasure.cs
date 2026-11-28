@@ -5,8 +5,15 @@ namespace DropReport.Analysis;
 public sealed record ChestReward(string Name, double OneIn, bool Weekly, bool Boosted);
 
 /// <summary>A Treasure Hours session: the token's odds are multiplied for chests opened inside it.
-/// Confirmed = Epic's own figure; otherwise the multiplier is what guides reported for that date.</summary>
-public sealed record BoostSession(DateTime StartUtc, DateTime EndUtc, double Multiplier, bool Confirmed);
+/// Confirmed = Epic's own figure; otherwise the multiplier is what guides reported for that date.
+/// Others = other rewards' multipliers in this session, by reward name (e.g. Gold outfit 7.5, Vehicle and decal 10).</summary>
+public sealed record BoostSession(DateTime StartUtc, DateTime EndUtc, double Multiplier, bool Confirmed, Dictionary<string, double> Others = null);
+
+/// <summary>Golden Week (Epic, 23 Nov 2026): every week's treasures come back into chests until the end event. Pool = how
+/// many of each weekly reward can drop (all five weeks' items, each at its own published rate, so "any of them" is Pool
+/// times the odds); Boost = week-long multipliers (Gold Outfits 2x). Check: with these, any treasure per chest goes from
+/// 1 in 62 to 1 in 20.6, Epic's "1 in 21".</summary>
+public sealed record GoldenWeek(DateTime StartUtc, DateTime EndUtc, Dictionary<string, int> Pool, Dictionary<string, double> Boost, bool Confirmed);
 
 /// <summary>Which chest searches you believe roll for the rewards. Nobody outside Epic knows for sure whether refilled or
 /// broken chests count, or whether a teammate's find shares the token, so these are the user's choice.</summary>
@@ -57,32 +64,58 @@ public static class Treasure
 
     /// <summary>The published odds file (data/treasure.json in the repo): lets odds and Treasure Hours be corrected
     /// without a new release.</summary>
-    public sealed record Data(int Season, DateTime SeasonEndUtc, List<ChestReward> Rewards, List<BoostSession> Sessions, string Updated);
+    public sealed record Data(int Season, DateTime SeasonEndUtc, List<ChestReward> Rewards, List<BoostSession> Sessions, string Updated,
+                              GoldenWeek GoldenWeek = null);
+
+    /// <summary>Golden Week, when the odds include one (null before 28 Nov 2026's data).</summary>
+    public static GoldenWeek Golden { get; private set; } = new(new DateTime(2026, 11, 28, 14, 0, 0, DateTimeKind.Utc), new DateTime(2026, 12, 5, 14, 0, 0, DateTimeKind.Utc),
+        new() { ["Gold outfit"] = 5, ["Vehicle and decal"] = 5, ["Pickaxe or back bling"] = 5, ["Jam track"] = 5, ["Loading screen"] = 5 },
+        new() { ["Gold outfit"] = 2 }, Confirmed: true);
 
     /// <summary>Use a downloaded odds file. Ignored unless it is for this season and looks sane (token first, odds > 1).</summary>
     public static bool Apply(Data d)
     {
         if (d == null || d.Season != Season || d.Rewards is not { Count: > 0 } || d.Rewards[0].Name != Token || d.Rewards.Any(r => r.OneIn <= 1)
-            || d.Sessions == null || d.Sessions.Any(s => s.EndUtc <= s.StartUtc || s.Multiplier < 1)) return false;
+            || d.Sessions == null || d.Sessions.Any(s => s.EndUtc <= s.StartUtc || s.Multiplier < 1 || s.Others?.Values.Any(v => v < 1) == true)
+            || d.GoldenWeek is { } gw && (gw.EndUtc <= gw.StartUtc || gw.Pool?.Values.Any(v => v < 1) == true || gw.Boost?.Values.Any(v => v < 1) == true)) return false;
         Rewards = d.Rewards; Sessions = d.Sessions.OrderBy(s => s.StartUtc).ToList(); SeasonEndUtc = d.SeasonEndUtc;
+        if (d.GoldenWeek != null) Golden = d.GoldenWeek;
         Source = "updated " + d.Updated;
         return true;
     }
 
     /// <summary>The built-in values as an odds file (what data/treasure.json starts from).</summary>
-    public static Data BuiltIn() => new(Season, SeasonEndUtc, Rewards.ToList(), Sessions.ToList(), "2026-11-25");
+    public static Data BuiltIn() => new(Season, SeasonEndUtc, Rewards.ToList(), Sessions.ToList(), "2026-11-28", Golden);
 
     private static List<BoostSession> BuildSessions()
     {
+        // other rewards in Treasure Hours (Epic): 7 Nov 2-4 PM Gold Outfit 7.5x + Vehicle & Decal 10x, 9-11 PM Gold Outfit 10x;
+        // 28 Nov Gold Outfits 7.5x (15x with Golden Week's 2x) + Vehicles & Decals 10x. Not stated for 14 and 21 Nov.
         var list = new List<BoostSession>();
         foreach (var day in new[] { 7, 14, 21, 28 })
         {
             var d = new DateTime(2026, 11, day, 0, 0, 0, DateTimeKind.Utc);
-            list.Add(new BoostSession(d.AddHours(19), d.AddHours(day == 14 ? 23 : 21), 1.5, Confirmed: day is 7 or 28));
-            list.Add(new BoostSession(d.AddHours(26), d.AddHours(28), day == 7 ? 2.0 : 1.5, Confirmed: day is 7 or 28));
+            Dictionary<string, double> pm = day is 7 or 28 ? new() { ["Gold outfit"] = 7.5, ["Vehicle and decal"] = 10 } : null;
+            Dictionary<string, double> night = day == 7 ? new() { ["Gold outfit"] = 10 } : day == 28 ? new() { ["Gold outfit"] = 7.5, ["Vehicle and decal"] = 10 } : null;
+            list.Add(new BoostSession(d.AddHours(19), d.AddHours(day == 14 ? 23 : 21), 1.5, Confirmed: day is 7 or 28, pm));
+            list.Add(new BoostSession(d.AddHours(26), d.AddHours(28), day == 7 ? 2.0 : 1.5, Confirmed: day is 7 or 28, night));
         }
         return list;
     }
+
+    /// <summary>A reward's odds multiplier for a chest opened at this moment: Treasure Hours (token: the session's
+    /// multiplier; others: the session's Others) times Golden Week's pool and boost.</summary>
+    public static double MultiplierAt(ChestReward r, DateTime utc)
+    {
+        var s = SessionAt(utc);
+        var m = r.Name == Token ? s?.Multiplier ?? 1.0 : s?.Others?.GetValueOrDefault(r.Name, 1.0) ?? 1.0;
+        if (Golden is { } g && utc >= g.StartUtc && utc < g.EndUtc)
+            m *= (g.Pool?.GetValueOrDefault(r.Name, 1) ?? 1) * (g.Boost?.GetValueOrDefault(r.Name, 1.0) ?? 1.0);
+        return m;
+    }
+
+    /// <summary>Golden Week is on at this moment.</summary>
+    public static bool GoldenWeekOn(DateTime utc) => Golden is { } g && utc >= g.StartUtc && utc < g.EndUtc;
 
     /// <summary>The token multiplier for a chest opened at this moment (1 outside Treasure Hours).</summary>
     public static BoostSession SessionAt(DateTime utc) => Sessions.FirstOrDefault(s => utc >= s.StartUtc && utc < s.EndUtc);
@@ -179,11 +212,14 @@ public static class Treasure
     /// <summary>One match's token rolls. Each chest takes the boost of the moment it was searched (v11 summaries carry each
     /// chest's time; older ones fall back to the match start). Teammates' chests out of view take the average boost over
     /// their unseen searches' times.</summary>
-    public static MatchRolls Weigh(MatchSummary m, CountRule rule, double p)
+    public static MatchRolls Weigh(MatchSummary m, CountRule rule, double p) => Weigh(m, rule, p, Rewards[0]);
+
+    /// <summary>Same, for any reward: each chest takes that reward's multiplier at the moment it was searched.</summary>
+    public static MatchRolls Weigh(MatchSummary m, CountRule rule, double p, ChestReward reward)
     {
         var n = Eligible(m, rule);
         var t0 = DateTime.SpecifyKind(m.Start.Value, DateTimeKind.Local).ToUniversalTime();
-        double At(double t) => SessionAt(t0.AddSeconds(t))?.Multiplier ?? 1.0;
+        double At(double t) => MultiplierAt(reward, t0.AddSeconds(t));
         var mults = new List<double>();
         var boosted = 0;
         if (m.Rolls == null) { mults.AddRange(Enumerable.Repeat(At(0), n)); boosted = At(0) > 1 ? n : 0; }
@@ -209,7 +245,7 @@ public static class Treasure
         int Matches, double ChestsPerMatch, double ChestsPerDay, int DaysLeft,
         double ProjectedChests, double ProjectedChance, IReadOnlyList<(double Chance, double Chests)> Milestones,
         IReadOnlyList<(ChestReward Reward, double Chance, double Rolls)> Others, double ChestsPerWeek, int ChestsThisWeek, List<MatchRolls> PerMatch,
-        int Refills, int Broken, int TeamChests, int TeamEstimated = 0);
+        int Refills, int Broken, int TeamChests, int TeamEstimated = 0, DateTime? WeeklyFromUtc = null, bool GoldenWeek = false);
 
 
     public static Report Build(IReadOnlyCollection<MatchSummary> ms, CountRule rule, DateTime nowUtc)
@@ -231,15 +267,23 @@ public static class Treasure
         var milestones = new[] { 0.10, 0.25, 0.50 }.Select(c => (c, RollsFor(c, p))).ToList();
         // weekly rewards: this week's chests (the week resets Sunday 14:00 UTC); the rest: across the season so far
         var perWeek = perDay * 7;
-        var weekStart = WeekStartUtc(nowUtc);
-        var thisWeek = per.Where(x => DateTime.SpecifyKind(x.Match.Start.Value, DateTimeKind.Local).ToUniversalTime() >= weekStart).Sum(x => x.Chests);
-        var others = Rewards.Skip(1).Select(r => (r, r.Weekly ? AtLeastOne(thisWeek, 1.0 / r.OneIn) : AtLeastOne(chests, 1.0 / r.OneIn), r.Weekly ? thisWeek : (double)chests)).ToList();
+        // in Golden Week every week's treasures are back until the end event, so weekly rewards count its chests (it began
+        // Saturday, before the usual Sunday rotation)
+        var golden = GoldenWeekOn(nowUtc);
+        var weekStart = golden ? Golden.StartUtc : WeekStartUtc(nowUtc);
+        DateTime StartOf(MatchRolls x) => DateTime.SpecifyKind(x.Match.Start.Value, DateTimeKind.Local).ToUniversalTime();
+        var weekMatches = per.Where(x => StartOf(x) >= weekStart).Select(x => x.Match).ToList();
+        var thisWeek = per.Where(x => StartOf(x) >= weekStart).Sum(x => x.Chests);
+        // each chest at that reward's multiplier of its moment (Treasure Hours, Golden Week)
+        double ChanceOf(ChestReward r, IEnumerable<MatchSummary> set) =>
+            1 - Math.Exp(set.Where(m => m.Start != null).Sum(m => Weigh(m, rule, 1.0 / r.OneIn, r).LogMiss));
+        var others = Rewards.Skip(1).Select(r => (r, r.Weekly ? ChanceOf(r, weekMatches) : ChanceOf(r, ms), r.Weekly ? thisWeek : (double)chests)).ToList();
 
         int Sum(Func<ChestTypeCount, int> f, bool team) => ms.Sum(m => (team ? m.Chests.Team : m.Chests.ByType).Where(r => IsRewardChest(r.Type)).Sum(f));
         return new Report(chests, per.Sum(x => x.Boosted), chance, rolls,
             per.Count, per.Count > 0 ? (double)chests / per.Count : 0, perDay, daysLeft, projected, projectedChance, milestones, others, perWeek, thisWeek, per,
             Sum(r => r.OpenedRefill + r.BrokenRefill, false) + Sum(r => r.OpenedRefill + r.BrokenRefill, true),
             Sum(r => r.Broken, false) + Sum(r => r.Broken, true), Sum(r => r.Opened + r.Broken, true),
-            rule.Team && rule.Unseen ? ms.Sum(m => m.TeamEstimated) : 0);
+            rule.Team && rule.Unseen ? ms.Sum(m => m.TeamEstimated) : 0, weekStart, golden);
     }
 }
